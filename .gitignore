@@ -1,0 +1,21 @@
+# Python environment: specific to one machine, rebuilt with pip install
+.venv/
+__pycache__/
+*.pyc
+
+# Data: downloaded and decoded by scripts/prepare_fleet_data.py, so it can be regenerated
+data/
+
+# Secrets and local settings (AWS keys, passwords). Never commit these.
+# .env.example (committed) lists which settings are needed, without real values.
+.env
+
+# Spark output when run locally (checkpoints, temporary files)
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Editor and OS files
+.DS_Store
+.idea/

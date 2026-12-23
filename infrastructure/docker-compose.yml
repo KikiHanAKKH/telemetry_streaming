@@ -1,0 +1,103 @@
+# All containers for the pipeline. Run from this folder:  docker compose up -d
+#   Three Kafka brokers (each also a controller, so the cluster keeps working if one dies) and Spark.
+
+# Fixed project name, so container and volume names don't depend on which folder this file is in
+name: sensor_telemetry_streaming
+
+# Settings every broker shares. Each broker below adds only what is different about it.
+x-kafka-common: &kafka-common
+  image: apache/kafka:4.1.1
+  mem_limit: 1g
+
+x-kafka-env: &kafka-env
+  KAFKA_PROCESS_ROLES: broker,controller
+  CLUSTER_ID: zKiQuGwdQ6G4F1l-DW4C5A          # same on every broker = one cluster
+  # The 3 controllers vote on cluster decisions (like picking a new leader). Needs 2 of 3 alive.
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER     # brokers copy data to each other over the Docker network
+  # 3 copies of everything; a write needs 2 copies to succeed, so one broker can be down
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3    # consumer group bookmarks get 3 copies too
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  # Topics must be created on purpose, so a typo cannot create a new one
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+
+services:
+  # Each broker has two doors: HOST for programs on your Mac (one port per broker),
+  # DOCKER for other containers such as Spark (kafka-N:19092).
+  kafka-1:
+    <<: *kafka-common
+    container_name: kafka-1
+    ports: ["9092:9092"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: HOST://:9092,DOCKER://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9092,DOCKER://kafka-1:19092
+    volumes: ["kafka-1-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-2:
+    <<: *kafka-common
+    container_name: kafka-2
+    ports: ["9094:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: HOST://:9094,DOCKER://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9094,DOCKER://kafka-2:19092
+    volumes: ["kafka-2-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9094"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-3:
+    <<: *kafka-common
+    container_name: kafka-3
+    ports: ["9096:9096"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: HOST://:9096,DOCKER://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9096,DOCKER://kafka-3:19092
+    volumes: ["kafka-3-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9096"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  # Spark in local mode: driver and workers in one container (production splits them across machines).
+  spark:
+    build: ./spark
+    image: telemetry-spark:4.1.4
+    container_name: spark
+    depends_on:
+      kafka-1: {condition: service_healthy}
+      kafka-2: {condition: service_healthy}
+      kafka-3: {condition: service_healthy}
+    environment:
+      # Inside Docker: the DOCKER door of each broker, never localhost
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:19092,kafka-2:19092,kafka-3:19092
+    volumes: ["../src/spark_jobs:/opt/spark/jobs"]  # the pipeline code; edit on your Mac, no image rebuild
+    ports: ["4040:4040"]                        # Spark UI: http://localhost:4040
+    mem_limit: 2g
+    command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
+              "/opt/spark/jobs/read_kafka.py"]
+
+volumes:   # one disk per broker; messages survive container restarts
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
