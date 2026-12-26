@@ -33,7 +33,8 @@
     "speed_mps": {
       "type": "number",
       "minimum": 0,
-      "maximum": 100
+      "maximum": 100,
+      "x-soft-maximum": 55
     }
   }
 }
