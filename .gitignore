@@ -19,3 +19,6 @@ derby.log
 # Editor and OS files
 .DS_Store
 .idea/
+
+# Files parked for deletion: kept locally, never committed
+delete/
