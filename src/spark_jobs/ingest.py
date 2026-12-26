@@ -20,6 +20,13 @@ from pyspark.sql.types import BooleanType, DoubleType, LongType, StringType, Str
 
 KAFKA_BOOTSTRAP = os.environ["KAFKA_BOOTSTRAP_SERVERS"]  # no default: inside Docker, localhost is wrong
 SCHEMA_FILE = Path(os.environ.get("SCHEMA_FILE", "/opt/spark/schemas/telemetry_event.json"))
+# Where Spark saves "where am I": the offsets of every batch, and which batches finished.
+# Must be on storage that outlives the container (here: a folder on the Mac; S3 in step 3d).
+CHECKPOINT_DIR = os.environ.get("CHECKPOINT_DIR", "/opt/spark/checkpoints/ingest")
+# Most messages one micro-batch may take, across all partitions. After an outage the backlog is
+# split into normal-sized batches instead of one giant batch that could run out of memory.
+# Nothing is lost: the rest stays in Kafka for the next batches. Tuned during the load test.
+MAX_OFFSETS_PER_TRIGGER = int(os.environ.get("MAX_OFFSETS_PER_TRIGGER", "100000"))
 TOPIC = "vehicle-telemetry"
 
 # ---------------------------------------------------------------------------------------------
@@ -224,13 +231,21 @@ if __name__ == "__main__":
     spark = SparkSession.builder.appName("ingest").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     print(f"schema from {SCHEMA_FILE}: required={REQUIRED} optional={OPTIONAL}")
+    print(f"checkpoint at {CHECKPOINT_DIR}, max {MAX_OFFSETS_PER_TRIGGER} messages per batch")
 
     kafka_df = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
         .option("subscribe", TOPIC)
-        .option("startingOffsets", "latest")  # no checkpoint yet (3c); skip the old backlog, show live data
+        # Only used on the very FIRST run, when no checkpoint exists. After that, the checkpoint decides.
+        .option("startingOffsets", "earliest")
+        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
         .load()
     )
-    query = kafka_df.writeStream.foreachBatch(handle_batch).trigger(processingTime="5 seconds").start()
+    query = (
+        kafka_df.writeStream.foreachBatch(handle_batch)
+        .option("checkpointLocation", CHECKPOINT_DIR)
+        .trigger(processingTime="5 seconds")
+        .start()
+    )
     query.awaitTermination()

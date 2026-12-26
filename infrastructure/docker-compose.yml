@@ -92,9 +92,12 @@ services:
       # Inside Docker: the DOCKER door of each broker, never localhost
       KAFKA_BOOTSTRAP_SERVERS: kafka-1:19092,kafka-2:19092,kafka-3:19092
       SCHEMA_FILE: /opt/spark/schemas/telemetry_event.json
+      CHECKPOINT_DIR: /opt/spark/checkpoints/ingest
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-100000}   # override for tests: MAX_OFFSETS_PER_TRIGGER=500 docker compose up -d spark
     volumes:
       - ../src/spark_jobs:/opt/spark/jobs        # the pipeline code; edit on your Mac, no image rebuild
       - ../schemas:/opt/spark/schemas:ro         # the same schema file the producer uses (read-only)
+      - ../checkpoints:/opt/spark/checkpoints    # Spark's "where am I"; must survive the container
     ports: ["4040:4040"]                        # Spark UI: http://localhost:4040
     mem_limit: 2g
     command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
