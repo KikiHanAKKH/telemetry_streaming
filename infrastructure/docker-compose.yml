@@ -91,11 +91,14 @@ services:
     environment:
       # Inside Docker: the DOCKER door of each broker, never localhost
       KAFKA_BOOTSTRAP_SERVERS: kafka-1:19092,kafka-2:19092,kafka-3:19092
-    volumes: ["../src/spark_jobs:/opt/spark/jobs"]  # the pipeline code; edit on your Mac, no image rebuild
+      SCHEMA_FILE: /opt/spark/schemas/telemetry_event.json
+    volumes:
+      - ../src/spark_jobs:/opt/spark/jobs        # the pipeline code; edit on your Mac, no image rebuild
+      - ../schemas:/opt/spark/schemas:ro         # the same schema file the producer uses (read-only)
     ports: ["4040:4040"]                        # Spark UI: http://localhost:4040
     mem_limit: 2g
     command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
-              "/opt/spark/jobs/read_kafka.py"]
+              "/opt/spark/jobs/ingest.py"]
 
 volumes:   # one disk per broker; messages survive container restarts
   kafka-1-data:
