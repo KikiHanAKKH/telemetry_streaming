@@ -6,7 +6,8 @@ COPY conf/spark-defaults.conf /opt/spark/conf/spark-defaults.conf
 RUN mkdir -p /opt/spark/ivy && chown -R spark /opt/spark/ivy
 USER spark
 
-# Download the Kafka connector and everything it needs now, while building the image.
+# Download every library in spark-defaults.conf (Kafka connector, Iceberg, Iceberg's AWS bundle)
+# and everything they need now, while building the image.
 # The container then starts without the internet and always uses exactly these versions.
 RUN echo "from pyspark.sql import SparkSession; SparkSession.builder.getOrCreate().stop()" > /tmp/warm.py \
  && /opt/spark/bin/spark-submit /tmp/warm.py \

@@ -94,10 +94,15 @@ services:
       SCHEMA_FILE: /opt/spark/schemas/telemetry_event.json
       CHECKPOINT_DIR: /opt/spark/checkpoints/ingest
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-100000}   # override for tests: MAX_OFFSETS_PER_TRIGGER=500 docker compose up -d spark
+      # AWS: kiki-dev's existing keys, read from the mounted ~/.aws folder. No keys in this repo.
+      AWS_REGION: us-west-1
+      AWS_SHARED_CREDENTIALS_FILE: /opt/spark/.aws/credentials
+      AWS_CONFIG_FILE: /opt/spark/.aws/config
     volumes:
       - ../src/spark_jobs:/opt/spark/jobs        # the pipeline code; edit on your Mac, no image rebuild
       - ../schemas:/opt/spark/schemas:ro         # the same schema file the producer uses (read-only)
       - ../checkpoints:/opt/spark/checkpoints    # Spark's "where am I"; must survive the container
+      - ~/.aws:/opt/spark/.aws:ro                # AWS keys, read-only; the container can't change them
     ports: ["4040:4040"]                        # Spark UI: http://localhost:4040
     mem_limit: 2g
     command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
