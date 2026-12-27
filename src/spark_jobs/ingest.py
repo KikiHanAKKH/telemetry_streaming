@@ -1,14 +1,15 @@
-"""Step 3b: split every Kafka message into raw rows, parsed rows and dead-letter (DLQ) rows.
-
-For now each micro-batch only PRINTS the three outputs. Writing them (Iceberg tables, DLQ topic)
-comes in step 3d, once step 3c adds a checkpoint so a restart can't write the same rows twice.
+"""Step 3d: read Kafka, split every message into raw, parsed and dead-letter (DLQ) rows, and write
+each to its own Iceberg table, exactly once per table even when a batch reruns after a crash.
 
 Layout:
-  to_raw()             Kafka DataFrame -> raw rows (text + Kafka metadata). Can't fail.
-  parse_and_validate() raw rows -> (parsed rows, DLQ rows). The core logic; works on streaming
-                       AND batch DataFrames, so a backfill from the raw table reuses it unchanged.
-  find_schema_drift()  raw rows -> one row per added/missing field, for the "schema changed" alert.
-  handle_batch()       what runs every micro-batch: persist, split, print.
+  to_raw()               Kafka DataFrame -> raw rows (text + Kafka metadata). Can't fail.
+  parse_and_validate()   raw rows -> checked rows: every row, with its error_reason and quality_flags.
+                         The core logic; works on streaming AND batch DataFrames, so a backfill from
+                         the raw table reuses it unchanged.
+  to_parsed(), to_dlq()  checked rows -> the columns of the parsed and dlq tables.
+  find_schema_drift()    checked rows -> one row per added/missing field, for the "schema changed" alert.
+  write_once()           append to a table unless this batch is already in it (the batch check).
+  handle_batch()         what runs every micro-batch: persist, write raw -> parsed -> dlq, print one line.
 """
 import json
 import os
@@ -21,13 +22,28 @@ from pyspark.sql.types import BooleanType, DoubleType, LongType, StringType, Str
 KAFKA_BOOTSTRAP = os.environ["KAFKA_BOOTSTRAP_SERVERS"]  # no default: inside Docker, localhost is wrong
 SCHEMA_FILE = Path(os.environ.get("SCHEMA_FILE", "/opt/spark/schemas/telemetry_event.json"))
 # Where Spark saves "where am I": the offsets of every batch, and which batches finished.
-# Must be on storage that outlives the container (here: a folder on the Mac; S3 in step 3d).
+# Must be on storage that outlives the container (here: a folder on the Mac).
 CHECKPOINT_DIR = os.environ.get("CHECKPOINT_DIR", "/opt/spark/checkpoints/ingest")
 # Most messages one micro-batch may take, across all partitions. After an outage the backlog is
 # split into normal-sized batches instead of one giant batch that could run out of memory.
 # Nothing is lost: the rest stays in Kafka for the next batches. Tuned during the load test.
 MAX_OFFSETS_PER_TRIGGER = int(os.environ.get("MAX_OFFSETS_PER_TRIGGER", "100000"))
+# How often a micro-batch starts. Each batch is one Iceberg commit per table, so a short interval
+# means many small files; 1 minute is fresh enough for history and analytics (alerts read Kafka directly).
+TRIGGER_INTERVAL = os.environ.get("TRIGGER_INTERVAL", "1 minute")
 TOPIC = "vehicle-telemetry"
+
+# The Iceberg tables (created by create_tables.py; "lake" is the Glue catalog in spark-defaults.conf)
+RAW_TABLE = "lake.telemetry.raw"
+PARSED_TABLE = "lake.telemetry.parsed"
+DLQ_TABLE = "lake.telemetry.dlq"
+
+# Notes stored in every commit's snapshot summary; the batch check reads them back.
+QUERY_ID_PROP = "ingest.query-id"
+BATCH_ID_PROP = "ingest.batch-id"
+
+# Test only: crash right after the raw write of this batch, to prove a rerun skips raw. Unset = off.
+FAULT_CRASH_AFTER_RAW_BATCH = os.environ.get("FAULT_CRASH_AFTER_RAW_BATCH", "")
 
 # ---------------------------------------------------------------------------------------------
 # The schema: read from the same JSON Schema file the producer validates against (one source of truth)
@@ -81,8 +97,9 @@ def to_raw(kafka_df: DataFrame) -> DataFrame:
     )
 
 
-def parse_and_validate(raw: DataFrame) -> tuple[DataFrame, DataFrame]:
-    """raw rows -> (parsed rows, DLQ rows). No reading or writing in here, only transformations."""
+def parse_and_validate(raw: DataFrame) -> DataFrame:
+    """raw rows -> checked rows: every raw column plus keys, p (the parsed struct), the typed columns,
+    error_reason (null = passed) and quality_flags. No reading or writing in here, only transformations."""
     p = F.col("p")  # the loosely parsed struct, all text
 
     # Convert each field to its real type. try_cast returns null on bad input instead of raising
@@ -141,16 +158,20 @@ def parse_and_validate(raw: DataFrame) -> tuple[DataFrame, DataFrame]:
         all_definitely_passed = all_definitely_passed & fails.eqNullSafe(False)
     reason = reason.when(~all_definitely_passed, "unknown")
 
-    checked = checked.withColumn("error_reason", reason)
+    return checked.withColumn("error_reason", reason).withColumn("quality_flags", quality_flags)
 
-    parsed = checked.where(F.col("error_reason").isNull()).select(
+
+def to_parsed(checked: DataFrame) -> DataFrame:
+    """Rows that passed every check, in the columns of the parsed table."""
+    p = F.col("p")
+    return checked.where(F.col("error_reason").isNull()).select(
         F.col("schema_version_typed").cast("int").alias("schema_version"),
         p["event_id"].alias("event_id"),
         p["run_id"].alias("run_id"),
         p["vehicle_id"].alias("vehicle_id"),
         F.col("event_time_typed").alias("event_time"),
         F.col("speed_typed").alias("speed_mps"),
-        quality_flags.alias("quality_flags"),
+        F.col("quality_flags"),
         # lineage: where the row came from, and when
         F.col("partition").alias("kafka_partition"),
         F.col("offset").alias("kafka_offset"),
@@ -158,7 +179,10 @@ def parse_and_validate(raw: DataFrame) -> tuple[DataFrame, DataFrame]:
         F.current_timestamp().alias("ingest_time"),
     )
 
-    dlq = checked.where(F.col("error_reason").isNotNull()).select(
+
+def to_dlq(checked: DataFrame) -> DataFrame:
+    """Rows that failed a check, in the columns of the dlq table."""
+    return checked.where(F.col("error_reason").isNotNull()).select(
         "error_reason",
         F.col("value").alias("raw_value"),  # the original message, unchanged, so it can be replayed
         "topic",
@@ -167,12 +191,12 @@ def parse_and_validate(raw: DataFrame) -> tuple[DataFrame, DataFrame]:
         "kafka_timestamp",
         F.current_timestamp().alias("failed_at"),
     )
-    return parsed, dlq
 
 
-def find_schema_drift(raw: DataFrame) -> DataFrame:
-    """One row per (change, field): how many messages showed it, and one example to look at."""
-    with_keys = raw.select("partition", "offset", F.json_object_keys("value").alias("keys")).where(
+def find_schema_drift(checked: DataFrame) -> DataFrame:
+    """One row per (change, field): how many messages showed it, and one example to look at.
+    Reuses the keys column parse_and_validate already computed, so the JSON isn't read twice."""
+    with_keys = checked.select("partition", "offset", "keys").where(
         F.col("keys").isNotNull()  # invalid JSON is the DLQ's job, not drift
     )
     known = F.array(*[F.lit(f) for f in KNOWN_FIELDS])
@@ -193,37 +217,85 @@ def find_schema_drift(raw: DataFrame) -> DataFrame:
 # ---------------------------------------------------------------------------------------------
 # Running it as a stream
 # ---------------------------------------------------------------------------------------------
+_query_id = None
+
+
+def get_query_id() -> str:
+    """The streaming query's id: created with the checkpoint, the same across restarts, new only if
+    the checkpoint is deleted. Spark writes it to <checkpoint>/metadata before the first batch."""
+    global _query_id
+    if _query_id is None:
+        _query_id = json.loads(Path(CHECKPOINT_DIR, "metadata").read_text())["id"]
+    return _query_id
+
+
+def last_committed_batch(spark: SparkSession, table: str, query_id: str):
+    """Highest batch id this query has committed to the table, or None. Reads only metadata (the
+    table's snapshot list), never data. Compaction snapshots have no query id, so they never match."""
+    # DataFrame API, not SQL text: query_id is passed as a value and can never change the query
+    # (same safety as a parameterized query; spark.sql(args=...) loses its parameters behind
+    # Iceberg's SQL extension parser in Spark 4.1 + Iceberg 1.11).
+    summary = F.col("summary")
+    return (
+        spark.table(f"{table}.snapshots")
+        .where(summary[QUERY_ID_PROP] == query_id)
+        .agg(F.max(summary[BATCH_ID_PROP].cast("bigint")).alias("b"))
+        .first().b
+    )
+
+
+def write_once(df: DataFrame, table: str, query_id: str, batch_id: int) -> str:
+    """Append df to the table, unless this batch (or a later one) is already committed there.
+    The batch notes go into the same atomic commit as the rows, so they can never disagree."""
+    last = last_committed_batch(df.sparkSession, table, query_id)
+    if last is not None and last >= batch_id:
+        return "skipped (already committed)"
+    (
+        df.writeTo(table)
+        .option(f"snapshot-property.{QUERY_ID_PROP}", query_id)
+        .option(f"snapshot-property.{BATCH_ID_PROP}", str(batch_id))
+        .append()
+    )
+    return "written"
+
+
 def handle_batch(batch_df: DataFrame, batch_id: int) -> None:
-    raw = to_raw(batch_df).persist()  # read Kafka once; parsed, DLQ and drift all reuse it
+    raw = to_raw(batch_df).persist()  # read Kafka once; the raw write and the checks both reuse it
+    checked = None
     try:
-        total = raw.count()
-        if total == 0:
+        if raw.isEmpty():
             return
-        parsed, dlq = parse_and_validate(raw)
-        parsed_n, dlq_n = parsed.count(), dlq.count()
-        print(f"\n========== batch {batch_id}: {total} raw = {parsed_n} parsed + {dlq_n} DLQ ==========")
+        checked = parse_and_validate(raw).persist()  # parse and check once; every step below reuses it
+        query_id = get_query_id()
 
-        print("raw (first 2):")
-        raw.orderBy("partition", "offset").show(2, truncate=60)
+        # One pass for all the counts: one row per error_reason (null = parsed).
+        counts = checked.groupBy("error_reason").agg(
+            F.count("*").alias("n"),
+            F.sum(F.when(F.size("quality_flags") > 0, 1).otherwise(0)).alias("flagged"),
+        ).collect()
+        parsed_n = sum(r.n for r in counts if r.error_reason is None)
+        flagged_n = sum(r.flagged for r in counts if r.error_reason is None)
+        dlq_by_reason = {r.error_reason: r.n for r in counts if r.error_reason is not None}
+        dlq_n = sum(dlq_by_reason.values())
 
-        print("parsed (first 3):")
-        parsed.orderBy("kafka_partition", "kafka_offset").show(3, truncate=False)
+        # Order: raw first (the exact copy of Kafka, independent of our parsing code), dlq last.
+        status = {"raw": write_once(raw, RAW_TABLE, query_id, batch_id)}
+        if FAULT_CRASH_AFTER_RAW_BATCH == str(batch_id):
+            print(f"FAULT INJECTION: crashing after the raw write of batch {batch_id}", flush=True)
+            os._exit(1)
+        status["parsed"] = write_once(to_parsed(checked), PARSED_TABLE, query_id, batch_id) if parsed_n else "nothing to write"
+        status["dlq"] = write_once(to_dlq(checked), DLQ_TABLE, query_id, batch_id) if dlq_n else "nothing to write"
 
-        flagged = parsed.where(F.size("quality_flags") > 0)
-        flagged_n = flagged.count()
-        if flagged_n:
-            print(f"suspicious but kept: {flagged_n} rows")
-            flagged.select(F.explode("quality_flags").alias("flag")).groupBy("flag").count().show(truncate=False)
+        reasons = ", ".join(f"{k}: {v}" for k, v in sorted(dlq_by_reason.items()))
+        print(f"batch {batch_id}: {parsed_n + dlq_n} raw -> {parsed_n} parsed ({flagged_n} flagged), "
+              f"{dlq_n} dlq {{{reasons}}} | " + ", ".join(f"{t} {s}" for t, s in status.items()), flush=True)
 
-        if dlq_n:
-            print("DLQ by reason:")
-            dlq.groupBy("error_reason").count().orderBy("error_reason").show(truncate=False)
-            dlq.orderBy("partition", "offset").show(10, truncate=60)
-
-        for row in find_schema_drift(raw).collect():
+        for row in find_schema_drift(checked).collect():
             print(f'SCHEMA CHANGE: {row.change} "{row.field}" in {row.messages} messages '
-                  f"(batch {batch_id}, e.g. partition {row.example.partition} offset {row.example.offset})")
+                  f"(batch {batch_id}, e.g. partition {row.example.partition} offset {row.example.offset})", flush=True)
     finally:
+        if checked is not None:
+            checked.unpersist()
         raw.unpersist()
 
 
@@ -231,7 +303,9 @@ if __name__ == "__main__":
     spark = SparkSession.builder.appName("ingest").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     print(f"schema from {SCHEMA_FILE}: required={REQUIRED} optional={OPTIONAL}")
-    print(f"checkpoint at {CHECKPOINT_DIR}, max {MAX_OFFSETS_PER_TRIGGER} messages per batch")
+    print(f"checkpoint at {CHECKPOINT_DIR}, max {MAX_OFFSETS_PER_TRIGGER} messages per batch, "
+          f"trigger every {TRIGGER_INTERVAL}")
+    print(f"writing to {RAW_TABLE}, {PARSED_TABLE}, {DLQ_TABLE}")
 
     kafka_df = (
         spark.readStream.format("kafka")
@@ -245,7 +319,7 @@ if __name__ == "__main__":
     query = (
         kafka_df.writeStream.foreachBatch(handle_batch)
         .option("checkpointLocation", CHECKPOINT_DIR)
-        .trigger(processingTime="5 seconds")
+        .trigger(processingTime=TRIGGER_INTERVAL)
         .start()
     )
     query.awaitTermination()
