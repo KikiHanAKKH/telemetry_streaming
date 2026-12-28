@@ -95,7 +95,6 @@ services:
       CHECKPOINT_DIR: /opt/spark/checkpoints/ingest
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-100000}   # override for tests: MAX_OFFSETS_PER_TRIGGER=500 docker compose up -d spark
       TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-1 minute}               # override for tests: TRIGGER_INTERVAL="10 seconds"
-      FAULT_CRASH_AFTER_RAW_BATCH: ${FAULT_CRASH_AFTER_RAW_BATCH:-}  # test only: crash after this batch's raw write
       # AWS: kiki-dev's existing keys, read from the mounted ~/.aws folder. No keys in this repo.
       AWS_REGION: us-west-1
       AWS_SHARED_CREDENTIALS_FILE: /opt/spark/.aws/credentials

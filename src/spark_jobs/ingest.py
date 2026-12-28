@@ -42,9 +42,6 @@ DLQ_TABLE = "lake.telemetry.dlq"
 QUERY_ID_PROP = "ingest.query-id"
 BATCH_ID_PROP = "ingest.batch-id"
 
-# Test only: crash right after the raw write of this batch, to prove a rerun skips raw. Unset = off.
-FAULT_CRASH_AFTER_RAW_BATCH = os.environ.get("FAULT_CRASH_AFTER_RAW_BATCH", "")
-
 # ---------------------------------------------------------------------------------------------
 # The schema: read from the same JSON Schema file the producer validates against (one source of truth)
 # ---------------------------------------------------------------------------------------------
@@ -280,9 +277,6 @@ def handle_batch(batch_df: DataFrame, batch_id: int) -> None:
 
         # Order: raw first (the exact copy of Kafka, independent of our parsing code), dlq last.
         status = {"raw": write_once(raw, RAW_TABLE, query_id, batch_id)}
-        if FAULT_CRASH_AFTER_RAW_BATCH == str(batch_id):
-            print(f"FAULT INJECTION: crashing after the raw write of batch {batch_id}", flush=True)
-            os._exit(1)
         status["parsed"] = write_once(to_parsed(checked), PARSED_TABLE, query_id, batch_id) if parsed_n else "nothing to write"
         status["dlq"] = write_once(to_dlq(checked), DLQ_TABLE, query_id, batch_id) if dlq_n else "nothing to write"
 
