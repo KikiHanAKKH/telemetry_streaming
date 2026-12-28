@@ -10,8 +10,8 @@ data/fleet/*.npz ──► producer.py ──► Kafka (3 brokers, topic vehicle
    (recordings)      (acts as cars)            │
                                                ▼
                                    Spark Structured Streaming
-                                   ├─ ingest.py        raw + parsed layers (Iceberg on S3)   [step 3b: built, prints only]
-                                   │                   bad rows → Kafka topic vehicle-telemetry-dlq
+                                   ├─ ingest.py        raw, parsed and dlq tables (Iceberg on S3, Glue catalog)  [steps 3b–3d ✅]
+                                   │                   exactly once per table, every 1 minute
                                    └─ detect_events.py hard braking                          [planned]
                                                │
                                                ▼
@@ -21,7 +21,7 @@ data/fleet/*.npz ──► producer.py ──► Kafka (3 brokers, topic vehicle
                                    Prometheus + Grafana                                      [planned]
 ```
 
-Status: producer ✅ · Kafka (3 brokers) ✅ · Spark reading from Kafka ✅ (step 3a) · `ingest.py` parsing, checks, DLQ split and drift detection ✅ (step 3b, section 4; outputs printed, not yet written) · everything after that is planned.
+Status: producer ✅ · Kafka (3 brokers) ✅ · Spark reading from Kafka ✅ (step 3a) · `ingest.py` parsing, checks, DLQ split and drift detection ✅ (step 3b, section 4) · checkpoint and batch size limit ✅ (step 3c, section 5) · writes to Iceberg on S3, exactly once per table, plus table maintenance ✅ (step 3d, section 6) · `detect_events.py` (step 3e) and everything after it are planned.
 
 ---
 
@@ -105,12 +105,15 @@ closing in means a near-miss).
 | `data/` | data (gitignored) | Per-car `.npz` recordings + `manifest.csv`. Not on GitHub; rebuild with the prepare script. |
 | `schemas/telemetry_event.json` | shared contract | The rules every event must follow: required fields, types, ranges (`speed_mps` 0–100, `vehicle_id` like `car_123`). The producer checks each event against it. `schema_version` lets readers tell old formats from new ones if the format ever changes. Top-level because producer and Spark both depend on it. |
 | `scripts/prepare_fleet_data.py` | one-time setup | Decodes the raw CAN logs into `data/fleet/`. Not part of the live pipeline. |
-| `infrastructure/docker-compose.yml` | infrastructure | Describes the whole local cluster: 3 Kafka brokers + Spark, their ports, disk volumes, memory limits, startup order (Spark waits for healthy brokers), and the environment variables. Spark finds Kafka through `KAFKA_BOOTSTRAP_SERVERS` and the shared Docker network. |
+| `infrastructure/docker-compose.yml` | infrastructure | Describes the whole local cluster: 3 Kafka brokers + Spark, their ports, disk volumes, memory limits, startup order (Spark waits for healthy brokers), and the environment variables. Spark finds Kafka through `KAFKA_BOOTSTRAP_SERVERS` and the shared Docker network, and AWS through `~/.aws` mounted read-only (no keys in the repo). |
 | `infrastructure/kafka/create_topic.sh` | infrastructure | Creates `vehicle-telemetry`: 12 partitions, 3 copies, `min.insync.replicas=2`, kept 1 day. The topic's settings are design decisions, so they live in a file instead of being typed by hand. |
-| `infrastructure/spark/Dockerfile` | infrastructure | Builds the Spark image: official `apache/spark:4.1.4-python3` + the Kafka connector library, downloaded at build time so the container starts fast. |
-| `infrastructure/spark/conf/spark-defaults.conf` | infrastructure | Spark settings: which library to load (the Kafka connector), where to cache it, UTC time. |
+| `infrastructure/spark/Dockerfile` | infrastructure | Builds the Spark image: official `apache/spark:4.1.4-python3` + the Kafka connector, Iceberg and Iceberg's AWS bundle, downloaded at build time so the container starts fast and offline. |
+| `infrastructure/spark/conf/spark-defaults.conf` | infrastructure | Spark settings: the libraries to load, UTC time, and the Iceberg catalog `lake` (Glue holds the table list, S3 holds the files, read and written by Iceberg's own S3 client). |
+| `infrastructure/aws/telemetry_policy.json` | infrastructure | The IAM policy the pipeline runs under: only bucket `kiki-telemetry-streaming` (`warehouse/`, `checkpoints/`) and Glue database `telemetry`. A copy of the managed policy `telemetry-pipeline-access`; the account id is a wildcard, so it stays out of the repo. |
 | `src/producer/producer.py` | pipeline code | Acts as the cars: replays recordings into Kafka in real time. See section 3. |
-| `src/spark_jobs/ingest.py` | pipeline code (step 3b) | Kafka → raw rows + parsed rows + DLQ rows. See section 4. |
+| `src/spark_jobs/ingest.py` | pipeline code (steps 3b–3d) | Kafka → raw, parsed and dlq Iceberg tables, exactly once per table. See sections 4–6. |
+| `src/spark_jobs/create_tables.py` | one-time setup | Creates the three Iceberg tables in Glue (columns, day partitioning, metadata cleanup property). Safe to rerun. |
+| `src/spark_jobs/maintain_tables.py` | maintenance job, run by hand | Compaction and cleanup for the three tables. See section 6. |
 | `delete/` | parked files (gitignored) | Files kept locally but no longer in git. Holds `send_bad_messages.py`, the step 3b test tool. (`read_kafka.py`, the step 3a dev tool, was deleted; it is in git history.) |
 | `docs/project_overview.md` | documentation | This file. |
 | `.gitignore` | repo config | What git never uploads: `.venv/`, `data/`, `.env`, checkpoints, caches. |
@@ -199,7 +202,7 @@ dead-letter queue (DLQ) instead of losing it or crashing the stream.
 Kafka bytes ─► ingest.py ─┬─► raw rows     exact copy, never altered          → Iceberg on S3 (step 3d)
                           ├─► parsed rows  typed columns, passed every check  → Iceberg on S3 (step 3d),
                           │                                                     read by detect_events.py (3e)
-                          └─► DLQ rows     failed a check + the reason         → Kafka topic vehicle-telemetry-dlq (3d)
+                          └─► DLQ rows     failed a check + the reason         → Iceberg table lake.telemetry.dlq (3d)
 ```
 
 In step 3b all three outputs are **only printed** per micro-batch, to prove the split works. Real writes
@@ -259,9 +262,12 @@ come in step 3d, after step 3c adds a checkpoint, so a restart does not write th
   functions (`try_to_timestamp`, `try_cast`): "try to convert; if you can't, give null". The null fails
   a check and the row goes to the DLQ, while the stream keeps running.
 
-### The DLQ topic
+### The DLQ topic (step 3b; replaced in step 3d)
 
-`vehicle-telemetry-dlq` is a normal Kafka topic, stored on the same broker disks
+Since step 3d, rejected rows go to the Iceberg table `lake.telemetry.dlq` and this topic is deleted;
+section 6 explains why. The 3b design, for the record:
+
+`vehicle-telemetry-dlq` was a normal Kafka topic, stored on the same broker disks
 (`kafka-1-data` … `kafka-3-data`) with 3 copies. It differs from the main topic in two settings:
 
 - **Retention 7 days instead of 1:** a human has to notice, investigate and fix a problem before Kafka
@@ -400,7 +406,144 @@ about 5–6 s (waiting for the next 5-second micro-batch).
 
 ---
 
-## 5. How to run
+## 5. Step 3c: checkpoint and batch size limit
+
+**Goal:** a restart continues where the job stopped, and a big backlog can't arrive as one giant batch.
+
+| Setting | Value | What it does |
+|---|---|---|
+| `checkpointLocation` | `checkpoints/ingest` (a folder on the Mac, mounted into Spark) | Spark's record of "where am I". Must outlive the container |
+| `maxOffsetsPerTrigger` | 100,000 (env `MAX_OFFSETS_PER_TRIGGER`) | Most messages one batch may take. A backlog is split into normal-sized batches; nothing is lost, it just takes longer to catch up |
+| `startingOffsets` | `earliest` | Only used on the very first run, when no checkpoint exists |
+
+**Inside the checkpoint:** `offsets/N` is the plan for batch N (which offsets it covers), written
+before the batch runs; `commits/N` means batch N finished; `metadata` holds the query id. A batch with
+an `offsets` file but no `commits` file is rerun with the same offsets after a restart. That rerun is
+why step 3d needs writes that can be repeated safely.
+
+**Ways to lose your place:** deleting the checkpoint (the job starts over from `startingOffsets`:
+duplicates with `earliest`, a gap with `latest`), or Spark staying down longer than Kafka's 1-day
+retention (`failOnDataLoss` stops the query with an error rather than skip data silently).
+
+### How 3c was tested (2026-12-26)
+
+| Test | Result |
+|---|---|
+| First run with a checkpoint | Batch 0 read the whole topic: 3,616 raw (3,598 parsed + 18 DLQ) |
+| Restart | Spark stopped while batch 4 was planned but not committed; on restart batch 4 reran with the same offsets, then batch 5 caught up the 657 messages sent meanwhile. Batches 1–10 sum to 1,797, matching the producer |
+| `MAX_OFFSETS_PER_TRIGGER=500` | A backlog was read as 498 + 498 + 498 + 303; batch numbers continued after `--force-recreate` |
+
+The checkpoint stays local for now. Spark's checkpoint only works through Hadoop file systems, so S3
+would need `hadoop-aws`; that waits until Spark moves off the laptop.
+
+---
+
+## 6. Step 3d: Iceberg on S3
+
+**Goal:** write the three outputs of `ingest.py` to tables, exactly once per table, even when a batch
+reruns after a crash.
+
+```
+Kafka ─► ingest.py, every 1 minute ─┬─► lake.telemetry.raw     partitioned by days(kafka_timestamp)
+                                    ├─► lake.telemetry.parsed  partitioned by days(event_time)
+                                    └─► lake.telemetry.dlq     partitioned by days(failed_at)
+                                                  │
+                         Glue (table list) + S3 bucket kiki-telemetry-streaming/warehouse (files)
+```
+
+### AWS setup
+
+- **Region** us-west-1; **bucket** `kiki-telemetry-streaming`; **Glue database** `telemetry`.
+- **Credentials:** IAM user `kiki-dev`'s existing keys from `~/.aws`, mounted read-only into Spark.
+  Root is used only in the console; no root access keys exist.
+- **Permissions:** the managed policy `telemetry-pipeline-access` (copy in
+  `infrastructure/aws/telemetry_policy.json`): read and write only under `warehouse/` and
+  `checkpoints/`, and only the `telemetry` Glue database. A managed policy, because inline policies
+  share a 2,048-character limit per user.
+- **Libraries:** `iceberg-spark-runtime-4.1_2.13:1.11.0` and `iceberg-aws-bundle:1.11.0`. Iceberg reads
+  and writes S3 with its own client (S3FileIO), so `hadoop-aws` isn't needed.
+
+### Files
+
+| File | Kind | Change |
+|---|---|---|
+| `infrastructure/spark/conf/spark-defaults.conf` | infrastructure | Iceberg libraries, SQL extensions, catalog `lake` |
+| `infrastructure/docker-compose.yml` | infrastructure | `~/.aws` mount, `AWS_REGION`, `TRIGGER_INTERVAL` |
+| `infrastructure/aws/telemetry_policy.json` | infrastructure | New: the IAM policy |
+| `infrastructure/kafka/create_topic.sh` | infrastructure | The DLQ topic removed |
+| `src/spark_jobs/create_tables.py` | one-time setup | New: the three tables |
+| `src/spark_jobs/ingest.py` | pipeline code | The changes below |
+| `src/spark_jobs/maintain_tables.py` | maintenance job | New: compaction and cleanup |
+
+### What changed in `ingest.py`
+
+1. **Trigger every 1 minute** (env `TRIGGER_INTERVAL`; tests use `10 seconds`). Each batch is one Iceberg
+   commit per table, so a short trigger means many small files. Iceberg is for history and analytics;
+   alerts (step 3e) read Kafka directly.
+2. **Parse once per batch.** `parse_and_validate` returns one `checked` DataFrame (every row with its
+   `error_reason` and `quality_flags`), which is persisted. Parsed and DLQ rows are cheap filters of it,
+   and the drift check reuses its `keys` column. Before: about 10 passes per batch, most reparsing JSON;
+   after: 2 passes over memory plus the writes.
+3. **Writes in the order raw → parsed → dlq.** Raw first: the exact copy of Kafka, independent of the
+   parsing code. DLQ last: the fewest reruns reach it. An empty DLQ batch is not written.
+4. **The batch check (exactly once per table).** Every append is tagged in its Iceberg snapshot summary
+   with `ingest.query-id` and `ingest.batch-id`; the tags and the rows are one atomic commit. Before each
+   write, `max(batch-id)` for this query id is read from `<table>.snapshots` (metadata only). If it is ≥
+   the current batch, the write is skipped. Compaction snapshots have no query id, so they never match.
+   The query id comes from `checkpoints/ingest/metadata`: the same across restarts, new only if the
+   checkpoint is deleted, so a new checkpoint never skips new data.
+5. **One summary line per batch** from a single `groupBy("error_reason")`, plus `SCHEMA CHANGE` lines
+   when a field changes. Sample tables are gone; query Iceberg instead.
+
+### Design decisions
+
+| Decision | Chosen | Why | Rejected |
+|---|---|---|---|
+| Avoiding duplicates on a rerun | Batch check on snapshot tags | One metadata lookup per table, the same cost at any table size | `MERGE INTO` on a key: reads the table every batch; Iceberg's own streaming sink per table: parses the JSON three times |
+| Where rejected rows go | Iceberg table `dlq` | No retention limit, no duplicates (same batch check), investigation is one SQL query. Alerts come from the DLQ count metric, not from reading the DLQ | Kafka topic: 7-day retention, no batch check; it wins only when a service must react to each bad message live |
+| Batch check query | DataFrame API | `spark.sql(..., args=...)` loses its parameters behind Iceberg's SQL extension parser (Spark 4.1 + Iceberg 1.11). The DataFrame filter is equally safe: the value is never SQL text | f-string SQL: an injection habit |
+| Checkpoint location | Local folder | Spark's checkpoint needs a Hadoop file system for S3 (`hadoop-aws`) | S3: shelved until Spark leaves the laptop |
+| Snapshot retention | 7 days | Time travel window; longer than Kafka's 1-day retention, so a rerun can never outlive its tagged snapshot | — |
+
+### Table maintenance (`maintain_tables.py`)
+
+Every commit adds files and never changes old ones (about 43,000 commits per table per month at one per
+minute). Four built-in Iceberg procedures, in this order, for each table:
+
+| Procedure | Clears |
+|---|---|
+| `rewrite_data_files` (closed days only) | small data files, merged into large ones; never touches today's partition, so it can't collide with the stream |
+| `rewrite_manifests` | many small manifests, merged so query planning stays fast |
+| `expire_snapshots` (older than 7 days, keep at least 1) | old snapshots, then deletes files no remaining snapshot uses: the step that frees space |
+| `remove_orphan_files` (`prefix_listing => true`) | files from crashed writes, older than 3 days. `prefix_listing` lists through Iceberg's S3 client instead of Hadoop's |
+
+Old `metadata.json` files are removed by the table property
+`write.metadata.delete-after-commit.enabled=true` (keep 100), set in `create_tables.py`.
+
+### Backfills
+
+Rejected rows are replayed from the dlq table; rows that passed but were wrong (a logic bug, such as
+mph) are backfilled from raw by reprocessing whole day partitions and overwriting them in parsed.
+Only closed days are backfilled; fixing today means pausing the stream or using `MERGE`.
+
+### How 3d was tested (2026-12-27)
+
+| Test | Result |
+|---|---|
+| Tables | `dlq` created; raw and parsed untouched; all three `ICEBERG` in Glue |
+| Normal run: 3 cars + 13 test messages | raw 1,810 = sent; parsed 1,800 + dlq 10 (reasons match 3b); 0 duplicate (partition, offset) |
+| Summary line | `batch 15: 283 raw -> 273 parsed (1 flagged), 10 dlq {...} \| raw written, parsed written, dlq written`, plus drift lines for `brake` and `speed` |
+| Crash between raw and parsed | A temporary test switch called `os._exit(1)` right after batch 17's raw write. The checkpoint had `offsets/17` but no `commits/17`; on restart: `raw skipped (already committed), parsed written`. raw 2,409, parsed 2,399, 0 duplicates. The switch was removed from the code afterwards |
+| Snapshot tags | Every append carries `ingest.query-id` (matching the checkpoint) and `ingest.batch-id` |
+| Maintenance | All four procedures ran on all three tables; nothing to compact or expire yet (all rows are today's). A manual compaction of today's raw partition merged 3 files into 1, rows unchanged, and the next batch was still written normally |
+
+Fixes found by testing: the parameterized query (above), full table names in `maintain_tables.py`
+(Spark had read `telemetry.raw` as catalog.table), and `prefix_listing => true` for
+`remove_orphan_files` (no Hadoop S3 file system in the image).
+
+---
+
+## 7. How to run
 
 From the project root:
 
@@ -408,8 +551,22 @@ From the project root:
 cd infrastructure && docker compose up -d kafka-1 kafka-2 kafka-3 && cd ..   # start Kafka
 sh infrastructure/kafka/create_topic.sh                                      # once
 .venv/bin/python src/producer/producer.py --cars 3                           # send 3 cars for ~60 s
-cd infrastructure && docker compose up -d spark && docker logs -f spark      # watch Spark read it
+cd infrastructure && docker compose run --rm --no-deps spark \
+  /opt/spark/bin/spark-submit /opt/spark/jobs/create_tables.py && cd ..       # once: the Iceberg tables
+cd infrastructure && docker compose up -d spark && docker logs -f spark      # stream Kafka into Iceberg
 ```
+
+Shorter batches for testing: `TRIGGER_INTERVAL="10 seconds" docker compose up -d --force-recreate spark`.
+
+Query the tables (from `infrastructure/`):
+
+```sh
+docker compose run --rm --no-deps spark /opt/spark/bin/spark-sql -e \
+  "SELECT error_reason, count(*) FROM lake.telemetry.dlq GROUP BY 1"
+```
+
+Table maintenance (by hand for now):
+`docker compose run --rm --no-deps spark /opt/spark/bin/spark-submit /opt/spark/jobs/maintain_tables.py`.
 
 Test `ingest.py` with bad and changed messages: `.venv/bin/python delete/send_bad_messages.py` (local only).
 
