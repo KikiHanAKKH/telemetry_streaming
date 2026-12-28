@@ -29,6 +29,7 @@ TABLES = {
         vehicle_id       STRING,
         event_time       TIMESTAMP,
         speed_mps        DOUBLE,
+        brake_pressed    BOOLEAN,
         quality_flags    ARRAY<STRING>,
         kafka_partition  INT,
         kafka_offset     BIGINT,
@@ -52,6 +53,12 @@ PARTITIONING = {
     "lake.telemetry.parsed": "days(event_time)",
     "lake.telemetry.dlq": "days(failed_at)",
 }
+# Columns added after a table was first created: (table, column, type, the column it goes after).
+# CREATE TABLE IF NOT EXISTS skips tables that already exist, so they need ALTER TABLE ADD COLUMN.
+# Iceberg only updates metadata (no data files are rewritten); older rows read the new column as null.
+ADDED_COLUMNS = [
+    ("lake.telemetry.parsed", "brake_pressed", "BOOLEAN", "speed_mps"),  # step 3e: brake pedal
+]
 # Every commit writes a new metadata.json; keep only the last 100 instead of all of them forever.
 TABLE_PROPERTIES = {
     "write.metadata.delete-after-commit.enabled": "true",
@@ -66,6 +73,10 @@ for table, columns in TABLES.items():
     # SET TBLPROPERTIES also applies to tables that already existed, so running this again updates them.
     props = ", ".join(f"'{k}' = '{v}'" for k, v in TABLE_PROPERTIES.items())
     spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ({props})")
+    for t, column, col_type, after in ADDED_COLUMNS:
+        if t == table and column not in spark.table(table).columns:
+            spark.sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_type} AFTER {after}")
+            print(f"added column {column} to {table}")
     print(f"\n{table}")
     spark.sql(f"DESCRIBE TABLE EXTENDED {table}").where("col_name IN ('Location', 'Provider', '_partition', 'Part 0')").show(truncate=False)
     spark.sql(f"SHOW TBLPROPERTIES {table}").where("key LIKE 'write.metadata%'").show(truncate=False)

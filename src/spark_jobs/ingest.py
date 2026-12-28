@@ -104,6 +104,9 @@ def parse_and_validate(raw: DataFrame) -> DataFrame:
     schema_version = p["schema_version"].try_cast(TARGET_TYPES["schema_version"])
     event_time = F.try_to_timestamp(p["event_time"])
     speed = p["speed_mps"].try_cast(TARGET_TYPES["speed_mps"])
+    # Optional field: null when left out. Not try_cast: Spark would also accept "yes", "1" or "t" as true.
+    # JSON true/false arrive here as the text "true"/"false"; anything else stays null and fails bad_brake.
+    brake = F.when(p["brake_pressed"] == "true", True).when(p["brake_pressed"] == "false", False)
 
     checked = raw.select(
         "*",
@@ -114,6 +117,7 @@ def parse_and_validate(raw: DataFrame) -> DataFrame:
         schema_version.alias("schema_version_typed"),
         event_time.alias("event_time_typed"),
         speed.alias("speed_typed"),
+        brake.alias("brake_typed"),
     )
 
     any_required_missing = F.lit(False)
@@ -131,6 +135,8 @@ def parse_and_validate(raw: DataFrame) -> DataFrame:
         ("bad_speed", F.col("speed_typed").isNull() | F.isnan("speed_typed")),
         # A number, but physically impossible (a sensor problem), e.g. the 182 m/s "all bits on" glitch.
         ("speed_out_of_range", ~F.col("speed_typed").between(SPEED_MIN, SPEED_MAX)),
+        # Optional field: leaving it out is fine (= unknown), but if it's there it must be true/false.
+        ("bad_brake", p["brake_pressed"].isNotNull() & F.col("brake_typed").isNull()),
     ]
 
     # Flag rules: the row is KEPT, but tagged. (flag name, condition that means "suspicious")
@@ -168,6 +174,7 @@ def to_parsed(checked: DataFrame) -> DataFrame:
         p["vehicle_id"].alias("vehicle_id"),
         F.col("event_time_typed").alias("event_time"),
         F.col("speed_typed").alias("speed_mps"),
+        F.col("brake_typed").alias("brake_pressed"),
         F.col("quality_flags"),
         # lineage: where the row came from, and when
         F.col("partition").alias("kafka_partition"),

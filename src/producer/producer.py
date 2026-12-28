@@ -1,6 +1,7 @@
 """Replay recorded drives into Kafka as if N cars were driving right now.
 
-Every car sends one message every 100 ms: its average speed over that 0.1 s.
+Every car sends one message every 100 ms: its average speed over that 0.1 s, and whether the brake
+pedal was pressed at any point in it.
 Run from the project root:  .venv/bin/python src/producer/producer.py --cars 3
 """
 import argparse
@@ -64,6 +65,10 @@ for n in range(1, args.cars + 1):
         "speed": data["speed"],
         "ticks": int((t[-1] - t[0]) / TICK_S),  # how many 0.1 s slices this recording has
         "pos": 0,  # index of the next sample not yet read, like a reader's offset
+        # The brake pedal is its own CAN message with its own clock (~38 samples/s), so it gets its own reader.
+        "brake_t": data["brake_t"],
+        "brake": data["brake"],
+        "brake_pos": 0,
     }
 total_ticks = max(car["ticks"] for car in cars.values())
 
@@ -86,6 +91,12 @@ try:
             while car["pos"] < len(t) and t[car["pos"]] < slice_end:
                 car["pos"] += 1
             hi = car["pos"]
+            # Same slice boundaries for the brake samples.
+            bt = car["brake_t"]
+            b_lo = car["brake_pos"]
+            while car["brake_pos"] < len(bt) and bt[car["brake_pos"]] < slice_end:
+                car["brake_pos"] += 1
+            b_hi = car["brake_pos"]
             event = {
                 "schema_version": 1,
                 "event_id": f"{run_id}-{vehicle_id}-{i}",
@@ -94,6 +105,10 @@ try:
                 "event_time": event_time,
                 "speed_mps": round(float(car["speed"][lo:hi].mean()), 3),
             }
+            # Pressed at ANY point in the slice: a short tap still counts. No brake samples in this
+            # slice -> leave the field out ("unknown"), rather than guess false.
+            if b_hi > b_lo:
+                event["brake_pressed"] = bool(car["brake"][b_lo:b_hi].max())
             validator.validate(event)  # stops with an error if the event breaks the schema
             producer.produce(TOPIC, key=vehicle_id, value=json.dumps(event), on_delivery=on_delivery)
 
