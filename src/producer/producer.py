@@ -3,6 +3,7 @@
 Every car sends one message every 100 ms: its average speed over that 0.1 s, and whether the brake
 pedal was pressed at any point in it.
 Run from the project root:  .venv/bin/python src/producer/producer.py --cars 3
+Replay chosen cars instead:  .venv/bin/python src/producer/producer.py --vehicles car_188,car_216
 """
 import argparse
 import json
@@ -29,8 +30,15 @@ FLEET_DIR = ROOT / "data" / "fleet"
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092,localhost:9094,localhost:9096")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--cars", type=int, default=1, help="replay car_001 ... car_N")
+which = parser.add_mutually_exclusive_group()
+which.add_argument("--cars", type=int, default=1, help="replay car_001 ... car_N")
+which.add_argument("--vehicles", help="replay exactly these cars, comma-separated, e.g. car_188,car_216")
 args = parser.parse_args()
+
+vehicle_ids = args.vehicles.split(",") if args.vehicles else [f"car_{n:03d}" for n in range(1, args.cars + 1)]
+missing = [v for v in vehicle_ids if not (FLEET_DIR / f"{v}.npz").exists()]
+if missing:
+    sys.exit(f"no recording for: {', '.join(missing)} (expected in {FLEET_DIR})")
 
 with open(SCHEMA_FILE) as f:
     validator = Draft202012Validator(json.load(f))
@@ -56,8 +64,7 @@ def on_delivery(err, msg):
 
 # Load every car once, before sending starts, so file reading never slows down the sending.
 cars = {}
-for n in range(1, args.cars + 1):
-    vehicle_id = f"car_{n:03d}"
+for vehicle_id in vehicle_ids:
     data = np.load(FLEET_DIR / f"{vehicle_id}.npz")
     t = data["speed_t"]
     cars[vehicle_id] = {
