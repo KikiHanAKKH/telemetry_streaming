@@ -3,6 +3,9 @@ FROM apache/spark:4.1.4-python3
 
 USER root
 COPY conf/spark-defaults.conf /opt/spark/conf/spark-defaults.conf
+# Postgres driver for Python: detect_events.py upserts with INSERT ... ON CONFLICT, which Spark's
+# built-in JDBC writer can't do (it only appends or overwrites). Pinned, like the Spark libraries.
+RUN pip install --no-cache-dir "psycopg[binary]==3.3.11"
 RUN mkdir -p /opt/spark/ivy && chown -R spark /opt/spark/ivy
 USER spark
 

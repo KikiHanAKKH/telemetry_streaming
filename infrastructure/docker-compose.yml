@@ -1,5 +1,6 @@
 # All containers for the pipeline. Run from this folder:  docker compose up -d
-#   Three Kafka brokers (each also a controller, so the cluster keeps working if one dies) and Spark.
+#   Three Kafka brokers (each also a controller, so the cluster keeps working if one dies), Spark and Postgres.
+#   Postgres needs POSTGRES_PASSWORD in infrastructure/.env (gitignored; see .env.example).
 
 # Fixed project name, so container and volume names don't depend on which folder this file is in
 name: sensor_telemetry_streaming
@@ -109,7 +110,56 @@ services:
     command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
               "/opt/spark/jobs/ingest.py"]
 
+  # The hot path: hard-braking detection. Same image as spark, its own job, checkpoint and UI port.
+  # Reads Kafka directly (not the Iceberg tables) so alerts don't wait for ingest's 1-minute commits.
+  detect-events:
+    image: telemetry-spark:4.1.4                 # built by the spark service above
+    container_name: detect-events
+    depends_on:
+      kafka-1: {condition: service_healthy}
+      kafka-2: {condition: service_healthy}
+      kafka-3: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:19092,kafka-2:19092,kafka-3:19092
+      SCHEMA_FILE: /opt/spark/schemas/telemetry_event.json
+      CHECKPOINT_DIR: /opt/spark/checkpoints/detect_events
+      # Only this job gets the Postgres password; ingest doesn't need it, so it doesn't have it.
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infrastructure/.env}
+    volumes:
+      - ../src/spark_jobs:/opt/spark/jobs
+      - ../schemas:/opt/spark/schemas:ro
+      - ../checkpoints:/opt/spark/checkpoints
+    ports: ["4041:4040"]                        # its Spark UI: http://localhost:4041 (ingest's is 4040)
+    mem_limit: 2g
+    command: ["/opt/spark/bin/spark-submit", "--master", "local[4]", "--driver-memory", "1g",
+              "/opt/spark/jobs/detect_events.py"]
+
+  # Postgres: the serving database for driving events (fast reads for Grafana and alerts).
+  # The lake (Iceberg) keeps the history; this keeps what dashboards ask about right now.
+  postgres:
+    image: postgres:18
+    container_name: postgres
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infrastructure/.env}
+    ports: ["127.0.0.1:5432:5432"]               # reachable from this Mac only, not the network
+    volumes:
+      - postgres-data:/var/lib/postgresql        # Postgres 18 keeps its data under here
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro   # runs once, on an empty volume
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "telemetry", "-d", "telemetry"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+
 volumes:   # one disk per broker; messages survive container restarts
   kafka-1-data:
   kafka-2-data:
   kafka-3-data:
+  postgres-data:   # Postgres rows survive container restarts
