@@ -25,10 +25,16 @@ TABLES = {
     "lake.telemetry.dlq": "failed_at",
 }
 KEEP_SNAPSHOTS_DAYS = 7   # time travel window; also longer than Kafka's 1-day retention (see notes)
+# A file not referenced by the table counts as an orphan only if it is older than this. A write still
+# in progress has uploaded files that no snapshot references YET; without this margin they'd be deleted
+# and that commit would point at missing files. Passed explicitly instead of relying on Iceberg's default.
+ORPHAN_MIN_AGE_DAYS = 3
 
 spark = SparkSession.builder.appName("maintain-tables").getOrCreate()
 spark.sparkContext.setLogLevel("WARN")
-cutoff = (datetime.now(timezone.utc) - timedelta(days=KEEP_SNAPSHOTS_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+now = datetime.now(timezone.utc)
+cutoff = (now - timedelta(days=KEEP_SNAPSHOTS_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+orphan_cutoff = (now - timedelta(days=ORPHAN_MIN_AGE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def files_and_rows(table: str) -> str:
@@ -62,8 +68,13 @@ for table, day_column in TABLES.items():
 
     # prefix_listing: list files through Iceberg's own S3 client; the default uses Hadoop's file
     # system, which this image doesn't include (Iceberg's S3FileIO replaces it everywhere else).
-    orphans = spark.sql(f"CALL lake.system.remove_orphan_files(table => '{table}', prefix_listing => true)").count()
-    print(f"remove_orphan_files: deleted {orphans} files")
+    orphans = spark.sql(f"""
+        CALL lake.system.remove_orphan_files(
+            table => '{table}',
+            older_than => TIMESTAMP '{orphan_cutoff}',
+            prefix_listing => true)
+    """).count()
+    print(f"remove_orphan_files: deleted {orphans} files (only files older than {orphan_cutoff} UTC)")
 
     print(f"after:  {files_and_rows(table)}")
 
