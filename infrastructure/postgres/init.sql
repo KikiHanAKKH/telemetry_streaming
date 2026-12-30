@@ -2,7 +2,7 @@
 -- but ONLY the first time it starts with an empty volume. To change the tables later, run the change
 -- by hand (or delete the postgres-data volume, which deletes every row).
 
--- One row per 1-second window in which a car's speed dropped more than 3.5 m/s.
+-- One row per window in which a car slowed down at more than 3.5 m/s² (about 0.36 g).
 -- Written by src/spark_jobs/detect_events.py, which upserts on the primary key: a batch that reruns
 -- after a crash writes the same rows again and overwrites them, so nothing is duplicated.
 CREATE TABLE IF NOT EXISTS hard_brake_windows (
@@ -12,8 +12,10 @@ CREATE TABLE IF NOT EXISTS hard_brake_windows (
     speed_start_mps  DOUBLE PRECISION NOT NULL,  -- speed at the window's earliest row
     speed_end_mps    DOUBLE PRECISION NOT NULL,  -- speed at its latest row
     drop_mps         DOUBLE PRECISION NOT NULL,  -- speed_start_mps - speed_end_mps
+    span_s           DOUBLE PRECISION NOT NULL,  -- seconds between the first and last row (about 1.0)
+    decel_mps2       DOUBLE PRECISION NOT NULL,  -- drop_mps / span_s: how fast the car slowed, m/s²
     pedal_seen       BOOLEAN,                    -- pedal pressed at least once; null = no pedal data
-    row_count        INTEGER          NOT NULL,  -- rows in the window (10 for a full second)
+    row_count        INTEGER          NOT NULL,  -- rows in the window (11 when none are missing)
     detected_at      TIMESTAMPTZ      NOT NULL DEFAULT now(),
     PRIMARY KEY (vehicle_id, window_start)
 );
@@ -46,7 +48,8 @@ SELECT vehicle_id || '-' || to_char(MIN(window_start) AT TIME ZONE 'UTC', 'YYYYM
        MIN(window_start)            AS start_time,
        MAX(window_end)              AS end_time,
        MAX(drop_mps)                AS peak_drop_mps,
-       ROUND((MAX(drop_mps) / 9.81)::numeric, 2) AS peak_g,
+       MAX(decel_mps2)              AS peak_decel_mps2,
+       ROUND((MAX(decel_mps2) / 9.81)::numeric, 2) AS peak_g,   -- 1 g = 9.81 m/s²
        COUNT(*)                     AS windows,
        -- true = pedal pressed at some point; false = never; null = no pedal data at all.
        -- Dashboards count only true; the unknown (null) count should stay at 0.
